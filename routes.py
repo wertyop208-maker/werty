@@ -19,7 +19,6 @@ auth_bp = Blueprint('auth', __name__)
 # =========================================================
 
 def generate_reset_token(user):
-    """Создаёт подписанный токен для сброса пароля."""
     serializer = URLSafeTimedSerializer(current_app.config['SECRET_KEY'])
     return serializer.dumps(
         {'user_id': user.id, 'pw_hash': user.password[-10:]},
@@ -28,7 +27,6 @@ def generate_reset_token(user):
 
 
 def verify_reset_token(token, max_age=3600):
-    """Проверяет токен. Возвращает объект User или None."""
     serializer = URLSafeTimedSerializer(current_app.config['SECRET_KEY'])
     try:
         data = serializer.loads(token, salt='password-reset-salt', max_age=max_age)
@@ -42,14 +40,12 @@ def verify_reset_token(token, max_age=3600):
 
 
 def send_reset_email(user, reset_url):
-    """Отправляет письмо со ссылкой на восстановление пароля."""
-    mail_server = os.environ.get('MAIL_SERVER')
-    mail_port = int(os.environ.get('MAIL_PORT', 587))
-    mail_username = os.environ.get('MAIL_USERNAME')
-    mail_password = os.environ.get('MAIL_PASSWORD')
-    mail_sender = os.environ.get('MAIL_DEFAULT_SENDER') or mail_username
+    mail_server = (os.environ.get('MAIL_SERVER') or '').strip()
+    mail_port = int((os.environ.get('MAIL_PORT') or '587').strip() or 587)
+    mail_username = (os.environ.get('MAIL_USERNAME') or '').strip()
+    mail_password = (os.environ.get('MAIL_PASSWORD') or '').strip()
+    mail_sender = (os.environ.get('MAIL_DEFAULT_SENDER') or mail_username).strip()
 
-    # Если SMTP не настроен — выводим ссылку в логи (удобно для теста)
     if not mail_server or not mail_username or not mail_password:
         print("=== SMTP НЕ НАСТРОЕН ===")
         print(f"Ссылка для сброса пароля для {user.email}:")
@@ -150,36 +146,43 @@ def add_to_library(game_id):
     return redirect(url_for('main.game_detail', game_id=game.id))
 
 
+# ==================== ЕДИНЫЙ ОТЗЫВ С ОЦЕНКОЙ (STYLE STEAM) ====================
+
 @main_bp.route('/game/<int:game_id>/add_comment', methods=['POST'])
 @login_required
 def add_comment(game_id):
     game = Game.query.get_or_404(game_id)
-    text = request.form.get('text')
-    if text and text.strip():
-        new_comment = Comment(text=text, author=current_user, game=game)
-        db.session.add(new_comment)
-        db.session.commit()
-        flash('Ваш отзыв успешно добавлен!', 'success')
-    else:
-        flash('Текст отзыва не может быть пустым.', 'warning')
-    return redirect(url_for('main.game_detail', game_id=game.id))
+    text = (request.form.get('text') or '').strip()
+    score_raw = request.form.get('score')
 
+    score = None
+    if score_raw:
+        try:
+            score = int(score_raw)
+        except ValueError:
+            score = None
 
-@main_bp.route('/game/<int:game_id>/rate', methods=['POST'])
-@login_required
-def rate_game(game_id):
-    game = Game.query.get_or_404(game_id)
-    score = int(request.form.get('score'))
+    if not score or score < 1 or score > 5:
+        flash('Пожалуйста, выберите оценку от 1 до 5 звёзд.', 'warning')
+        return redirect(url_for('main.game_detail', game_id=game.id))
+
+    if not text:
+        flash('Напишите текст отзыва.', 'warning')
+        return redirect(url_for('main.game_detail', game_id=game.id))
+
+    # Сохраняем или обновляем оценку пользователя
     existing_rating = Rating.query.filter_by(user_id=current_user.id, game_id=game.id).first()
-
     if existing_rating:
         existing_rating.score = score
-        flash('Ваша оценка обновлена!', 'success')
     else:
-        new_rating = Rating(score=score, user=current_user, game=game)
-        db.session.add(new_rating)
-        flash('Спасибо за вашу оценку!', 'success')
+        db.session.add(Rating(score=score, user=current_user, game=game))
+
+    # Добавляем сам отзыв
+    new_comment = Comment(text=text, author=current_user, game=game)
+    db.session.add(new_comment)
     db.session.commit()
+
+    flash('Ваш отзыв и оценка успешно опубликованы!', 'success')
     return redirect(url_for('main.game_detail', game_id=game.id))
 
 
@@ -315,7 +318,6 @@ def forgot_password():
             else:
                 flash('Почта не настроена на сервере. Ссылка выведена в логи приложения.', 'warning')
         else:
-            # Из соображений безопасности не раскрываем, есть ли такой email
             flash('Если такой email зарегистрирован, ссылка для сброса будет отправлена.', 'info')
 
         return redirect(url_for('auth.login'))
