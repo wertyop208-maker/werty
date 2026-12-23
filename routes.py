@@ -1,10 +1,83 @@
-from flask import Blueprint, render_template, request, redirect, url_for, flash
+import os
+import smtplib
+from email.message import EmailMessage
+from flask import (
+    Blueprint, render_template, request, redirect,
+    url_for, flash, current_app
+)
 from flask_login import login_user, logout_user, login_required, current_user
 from werkzeug.security import generate_password_hash, check_password_hash
+from itsdangerous import URLSafeTimedSerializer, SignatureExpired, BadSignature
 from models import db, User, Game, Comment, Rating, ForumTopic, ForumReply
 
 main_bp = Blueprint('main', __name__)
 auth_bp = Blueprint('auth', __name__)
+
+
+# =========================================================
+#                ВСПОМОГАТЕЛЬНЫЕ ФУНКЦИИ (ПОЧТА)
+# =========================================================
+
+def generate_reset_token(user):
+    """Создаёт подписанный токен для сброса пароля."""
+    serializer = URLSafeTimedSerializer(current_app.config['SECRET_KEY'])
+    return serializer.dumps(
+        {'user_id': user.id, 'pw_hash': user.password[-10:]},
+        salt='password-reset-salt'
+    )
+
+
+def verify_reset_token(token, max_age=3600):
+    """Проверяет токен. Возвращает объект User или None."""
+    serializer = URLSafeTimedSerializer(current_app.config['SECRET_KEY'])
+    try:
+        data = serializer.loads(token, salt='password-reset-salt', max_age=max_age)
+    except (SignatureExpired, BadSignature):
+        return None
+
+    user = User.query.get(data.get('user_id'))
+    if not user or user.password[-10:] != data.get('pw_hash'):
+        return None
+    return user
+
+
+def send_reset_email(user, reset_url):
+    """Отправляет письмо со ссылкой на восстановление пароля."""
+    mail_server = os.environ.get('MAIL_SERVER')
+    mail_port = int(os.environ.get('MAIL_PORT', 587))
+    mail_username = os.environ.get('MAIL_USERNAME')
+    mail_password = os.environ.get('MAIL_PASSWORD')
+    mail_sender = os.environ.get('MAIL_DEFAULT_SENDER') or mail_username
+
+    # Если SMTP не настроен — выводим ссылку в логи (удобно для теста)
+    if not mail_server or not mail_username or not mail_password:
+        print("=== SMTP НЕ НАСТРОЕН ===")
+        print(f"Ссылка для сброса пароля для {user.email}:")
+        print(reset_url)
+        print("========================")
+        return False
+
+    msg = EmailMessage()
+    msg['Subject'] = 'Восстановление пароля — GameHub'
+    msg['From'] = mail_sender
+    msg['To'] = user.email
+    msg.set_content(
+        f"Здравствуйте, {user.username}!\n\n"
+        f"Вы запросили сброс пароля на сайте GameHub.\n"
+        f"Перейдите по ссылке (действует 1 час):\n\n"
+        f"{reset_url}\n\n"
+        f"Если вы не запрашивали сброс — просто проигнорируйте это письмо."
+    )
+
+    try:
+        with smtplib.SMTP(mail_server, mail_port, timeout=15) as server:
+            server.starttls()
+            server.login(mail_username, mail_password)
+            server.send_message(msg)
+        return True
+    except Exception as e:
+        print(f"Ошибка отправки письма: {e}")
+        return False
 
 
 # =========================================================
@@ -13,7 +86,6 @@ auth_bp = Blueprint('auth', __name__)
 
 @main_bp.route('/')
 def index():
-    """Главная страница с фильтром по жанрам и поиском"""
     selected_genre = request.args.get('genre', '').strip()
     search_query = request.args.get('q', '').strip()
 
@@ -220,3 +292,59 @@ def logout():
     logout_user()
     flash('Вы вышли из системы.', 'info')
     return redirect(url_for('main.index'))
+
+
+# ==================== ВОССТАНОВЛЕНИЕ ПАРОЛЯ ====================
+
+@auth_bp.route('/forgot_password', methods=['GET', 'POST'])
+def forgot_password():
+    if current_user.is_authenticated:
+        return redirect(url_for('main.index'))
+
+    if request.method == 'POST':
+        email = request.form.get('email', '').strip()
+        user = User.query.filter_by(email=email).first()
+
+        if user:
+            token = generate_reset_token(user)
+            reset_url = url_for('auth.reset_password', token=token, _external=True)
+            sent = send_reset_email(user, reset_url)
+
+            if sent:
+                flash('Письмо со ссылкой для сброса пароля отправлено на вашу почту.', 'success')
+            else:
+                flash('Почта не настроена на сервере. Ссылка выведена в логи приложения.', 'warning')
+        else:
+            # Из соображений безопасности не раскрываем, есть ли такой email
+            flash('Если такой email зарегистрирован, ссылка для сброса будет отправлена.', 'info')
+
+        return redirect(url_for('auth.login'))
+
+    return render_template('forgot_password.html')
+
+
+@auth_bp.route('/reset_password/<token>', methods=['GET', 'POST'])
+def reset_password(token):
+    if current_user.is_authenticated:
+        return redirect(url_for('main.index'))
+
+    user = verify_reset_token(token)
+    if not user:
+        flash('Ссылка для сброса пароля недействительна или истекла. Запросите новую.', 'danger')
+        return redirect(url_for('auth.forgot_password'))
+
+    if request.method == 'POST':
+        password = request.form.get('password')
+        password2 = request.form.get('password2')
+
+        if not password or len(password) < 6:
+            flash('Пароль должен содержать минимум 6 символов.', 'warning')
+        elif password != password2:
+            flash('Пароли не совпадают.', 'danger')
+        else:
+            user.password = generate_password_hash(password, method='pbkdf2:sha256')
+            db.session.commit()
+            flash('Пароль успешно изменён! Теперь войдите с новым паролем.', 'success')
+            return redirect(url_for('auth.login'))
+
+    return render_template('reset_password.html', token=token)
